@@ -9,8 +9,11 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "android"))]
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+#[cfg(not(target_os = "android"))]
 use discord_rich_presence::activity::{Activity, ActivityType, Assets, Button, StatusDisplayType, Timestamps};
+#[cfg(not(target_os = "android"))]
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 use serde::{Deserialize, Serialize};
 
@@ -364,10 +367,24 @@ impl Card {
     }
 }
 
+#[cfg(target_os = "android")]
+pub struct Discord;
+
+#[cfg(target_os = "android")]
+impl Discord {
+    pub fn spawn() -> Option<Self> {
+        None
+    }
+
+    pub fn set(&self, _card: Option<Card>) {}
+}
+
+#[cfg(not(target_os = "android"))]
 pub struct Discord {
     tx: Sender<Option<Card>>,
 }
 
+#[cfg(not(target_os = "android"))]
 impl Discord {
     pub fn spawn() -> Option<Self> {
         let id = std::env::var("YTM_DISCORD_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| CLIENT_ID.to_owned());
@@ -384,6 +401,7 @@ impl Discord {
 
 /// How long until Discord takes another update, `sent` being when the last ones went out,
 /// oldest first and at most `MAX_SENDS` of them.
+#[cfg(not(target_os = "android"))]
 fn wait_to_send(sent: &VecDeque<Instant>, now: Instant) -> Duration {
     match sent.front() {
         Some(&first) if sent.len() >= MAX_SENDS => WINDOW.saturating_sub(now.saturating_duration_since(first)),
@@ -391,6 +409,7 @@ fn wait_to_send(sent: &VecDeque<Instant>, now: Instant) -> Duration {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn run(id: &str, rx: Receiver<Option<Card>>) {
     let mut client: Option<DiscordIpcClient> = None;
     let mut want: Option<Card> = None;
@@ -463,6 +482,7 @@ fn run(id: &str, rx: Receiver<Option<Card>>) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn activity(c: &Card) -> Activity<'_> {
     let mut a = Activity::new().activity_type(ActivityType::Listening).status_display_type(match c.status {
         Status::Name => StatusDisplayType::Name,

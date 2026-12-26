@@ -244,6 +244,7 @@ pub fn describe(e: &anyhow::Error) -> String {
 
 /// Cast's control channel to a speaker.
 struct Channel {
+    #[cfg(not(target_os = "android"))]
     tls: native_tls::TlsStream<TcpStream>,
     /// Bytes read but not yet a whole message.
     pending: Vec<u8>,
@@ -252,6 +253,12 @@ struct Channel {
 }
 
 impl Channel {
+    #[cfg(target_os = "android")]
+    fn open(_addr: SocketAddr) -> anyhow::Result<Self> {
+        anyhow::bail!("Chromecast is not supported on Android yet")
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn open(addr: SocketAddr) -> anyhow::Result<Self> {
         let tcp = TcpStream::connect_timeout(&addr, TIMEOUT).context("connecting")?;
         tcp.set_read_timeout(Some(TIMEOUT))?;
@@ -272,9 +279,17 @@ impl Channel {
     }
 
     fn send(&mut self, to: &str, namespace: &str, payload: &Value) -> anyhow::Result<()> {
-        let frame = encode(SENDER, to, namespace, &payload.to_string());
-        self.tls.write_all(&frame).context("sending to the speaker")?;
-        Ok(())
+        #[cfg(target_os = "android")]
+        {
+            let _ = (to, namespace, payload);
+            bail!("Chromecast is not supported on Android yet")
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let frame = encode(SENDER, to, namespace, &payload.to_string());
+            self.tls.write_all(&frame).context("sending to the speaker")?;
+            Ok(())
+        }
     }
 
     /// Sends a request to the device, numbered: the number its answer carries.
@@ -308,12 +323,20 @@ impl Channel {
                 }
                 return Ok(Some((namespace, payload)));
             }
-            let mut buf = [0u8; 4096];
-            match self.tls.read(&mut buf) {
-                Ok(0) => bail!("the speaker hung up"),
-                Ok(n) => self.pending.extend_from_slice(&buf[..n]),
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Ok(None),
-                Err(e) => return Err(e).context("reading from the speaker"),
+            #[cfg(target_os = "android")]
+            {
+                let _ = self.pending.len();
+                bail!("Chromecast is not supported on Android yet")
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let mut buf = [0u8; 4096];
+                match self.tls.read(&mut buf) {
+                    Ok(0) => bail!("the speaker hung up"),
+                    Ok(n) => self.pending.extend_from_slice(&buf[..n]),
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Ok(None),
+                    Err(e) => return Err(e).context("reading from the speaker"),
+                }
             }
         }
     }
@@ -350,7 +373,10 @@ impl Channel {
     }
 
     fn set_read_timeout(&self, t: Duration) {
+        #[cfg(not(target_os = "android"))]
         let _ = self.tls.get_ref().set_read_timeout(Some(t));
+        #[cfg(target_os = "android")]
+        let _ = t;
     }
 }
 
@@ -464,7 +490,10 @@ impl Session {
         let app_session = app["sessionId"].as_str().unwrap_or_default().to_owned();
         ch.connect(&transport)?;
 
+        #[cfg(not(target_os = "android"))]
         let local = ch.tls.get_ref().local_addr()?.ip();
+        #[cfg(target_os = "android")]
+        let local = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         let server = Server::start(local, speaker.addr.ip())?;
         let mut session = Self { ch, app_session, transport, server, client: None, load_request: 0, volume };
         session.client = Some(session.load(0, &AtomicBool::new(false))?);

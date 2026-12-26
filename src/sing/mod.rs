@@ -11,7 +11,13 @@ pub mod client;
 pub mod install;
 pub mod proto;
 pub mod source;
+#[cfg(not(target_os = "android"))]
 pub mod worker;
+#[cfg(target_os = "android")]
+pub mod worker {
+    pub const FLAG: &str = "--sing-worker";
+    pub fn run_if_asked() {}
+}
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};

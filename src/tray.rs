@@ -340,7 +340,7 @@ pub fn finish_interaction() {
     INTERACTING.store(false, Ordering::Relaxed);
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod desktop {
     use std::sync::Once;
 
@@ -433,6 +433,26 @@ mod desktop {
             .with_menu_on_left_click(false)
             .build()?;
         Ok(Icon { icon, png, song, play, next, prev, toggle })
+    }
+}
+
+#[cfg(target_os = "android")]
+mod desktop {
+    use super::{Cmd, Now};
+
+    pub struct Icon;
+
+    impl Icon {
+        pub fn set_shown(&self, _shown: bool) {}
+        pub fn set_now(&self, _now: &Now) {}
+    }
+
+    pub fn build(_png: image::RgbaImage, _wake: impl Fn() + Send + Sync + 'static) -> anyhow::Result<Icon> {
+        anyhow::bail!("tray icon is not supported on Android")
+    }
+
+    pub fn take() -> Vec<Cmd> {
+        Vec::new()
     }
 }
 

@@ -10,10 +10,15 @@
 
 use std::path::PathBuf;
 
+#[cfg(not(target_os = "android"))]
 use tao::event::{Event, WindowEvent};
+#[cfg(not(target_os = "android"))]
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+#[cfg(not(target_os = "android"))]
 use tao::platform::run_return::EventLoopExtRunReturn;
+#[cfg(not(target_os = "android"))]
 use tao::window::WindowBuilder;
+#[cfg(not(target_os = "android"))]
 use wry::{PageLoadEvent, WebContext, WebViewBuilder};
 
 /// Which sign-in.
@@ -80,6 +85,13 @@ pub const FLAG: &str = "--login";
 pub const SPOTIFY_FLAG: &str = "--login-spotify";
 
 /// Show the sign-in window in a child process; `done` is called exactly once.
+#[cfg(target_os = "android")]
+pub fn spawn(_site: Site, _profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send + 'static) {
+    done(Outcome::Failed("WebView sign-in on Android is not implemented yet".to_owned()));
+}
+
+/// Show the sign-in window in a child process; `done` is called exactly once.
+#[cfg(not(target_os = "android"))]
 pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send + 'static) {
     std::thread::Builder::new()
         .name("login".into())
@@ -216,6 +228,7 @@ pub fn webkit_env(cmd: &mut std::process::Command) {
 }
 
 /// Entry point of the child process: run the window and report on stdout.
+#[cfg(not(target_os = "android"))]
 pub fn child_main(site: Site, profile_dir: PathBuf) {
     match run(site, profile_dir) {
         Ok(Outcome::Cookie(c)) => println!("cookie {c}"),
@@ -228,6 +241,7 @@ pub fn child_main(site: Site, profile_dir: PathBuf) {
 /// Put the webview in its window. On Linux it goes in the GTK box tao made for it:
 /// wry's plain `build` only works with an X11 window that already exists, and these
 /// start hidden (and Wayland has no such window at all).
+#[cfg(not(target_os = "android"))]
 pub fn build_in<'a>(builder: WebViewBuilder<'a>, window: &'a tao::window::Window) -> wry::Result<wry::WebView> {
     #[cfg(target_os = "linux")]
     {
@@ -240,7 +254,7 @@ pub fn build_in<'a>(builder: WebViewBuilder<'a>, window: &'a tao::window::Window
 }
 
 /// The cookies the browser would send to `url`.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
 fn cookies_for(webview: &wry::WebView, url: &str) -> wry::Result<Vec<wry::cookie::Cookie<'static>>> {
     webview.cookies_for_url(url)
 }
@@ -300,6 +314,7 @@ fn store_id(profile_dir: &std::path::Path) -> [u8; 16] {
 /// The sign-in process's menu bar: an Edit menu, so the standard editing shortcuts reach
 /// the page, and ⌘W to close the window. Kept alive by the caller for as long as it runs.
 #[cfg(target_os = "macos")]
+#[cfg(not(target_os = "android"))]
 fn edit_menu() -> Option<tray_icon::menu::Menu> {
     use tray_icon::menu::{Menu, PredefinedMenuItem as Item, Submenu};
     // macOS titles the first menu with the app's name, whatever it's given.
@@ -323,6 +338,7 @@ fn edit_menu() -> Option<tray_icon::menu::Menu> {
     Some(menu)
 }
 
+#[cfg(not(target_os = "android"))]
 fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
 

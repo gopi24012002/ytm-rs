@@ -9,7 +9,49 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use souvlaki::{LoopStatus, MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig, SeekDirection};
+#[cfg(not(target_os = "android"))]
+use souvlaki::{MediaControls, MediaMetadata, MediaPlayback, PlatformConfig};
+#[cfg(not(target_os = "android"))]
+pub use souvlaki::{LoopStatus, MediaControlEvent, MediaPosition, SeekDirection};
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaPosition(pub Duration);
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeekDirection {
+    Forward,
+    Backward,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopStatus {
+    None,
+    Track,
+    Playlist,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum MediaControlEvent {
+    Play,
+    Pause,
+    Toggle,
+    Next,
+    Previous,
+    Stop,
+    Seek(SeekDirection),
+    SeekBy(SeekDirection, Duration),
+    SetPosition(MediaPosition),
+    SetVolume(f64),
+    SetShuffle(bool),
+    SetLoopStatus(LoopStatus),
+    OpenUri(String),
+    Raise,
+    Quit,
+}
 
 use crate::ui::Repeat;
 
@@ -68,6 +110,7 @@ impl Direct {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub struct Media {
     /// None while Settings › Window › Media controls is off, or where the OS has none.
     controls: Option<MediaControls>,
@@ -94,6 +137,7 @@ pub struct Media {
     thumbbar: Option<Box<std::cell::RefCell<Option<thumbbar::ThumbBar>>>>,
 }
 
+#[cfg(not(target_os = "android"))]
 impl Media {
     /// The taskbar buttons go in at once; the OS's media controls wait for `set_enabled`.
     pub fn new(
@@ -317,6 +361,35 @@ impl Media {
 }
 
 /// The app's repeat as MPRIS has it: Repeat all repeats the queue, MPRIS's "playlist".
+#[cfg(target_os = "android")]
+pub struct Media;
+
+#[cfg(target_os = "android")]
+impl Media {
+    pub fn new(
+        _hwnd: Option<*mut std::ffi::c_void>,
+        _tx: Sender<MediaControlEvent>,
+        _direct: Direct,
+        _wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self
+    }
+
+    pub fn set_enabled(&mut self, _on: bool) {}
+    pub fn set_direct(&self, _open: bool) {}
+    pub fn set_track(&mut self, _title: &str, _artist: &str, _album: Option<&str>, _cover: Option<&str>, _secs: Option<u32>) {}
+    pub fn set_cover(&mut self, _file: &str) {}
+    pub fn sync_length(&mut self, _len: Option<Duration>) {}
+    pub fn start(&mut self, _at: Duration) {}
+    pub fn sync(&mut self, _playing: bool, _loading: bool, _pos: Duration) {}
+    pub fn sync_volume(&mut self, _volume: f32) -> Option<Duration> {
+        None
+    }
+    pub fn sync_modes(&mut self, _shuffle: bool, _repeat: Repeat) {}
+    pub fn resend_shuffle(&mut self) {}
+    pub fn resend_repeat(&mut self) {}
+}
+
 pub fn loop_status(repeat: Repeat) -> LoopStatus {
     match repeat {
         Repeat::Off => LoopStatus::None,

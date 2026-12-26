@@ -7,8 +7,11 @@
 use std::fs;
 use std::path::Path;
 
+#[cfg(not(target_os = "android"))]
 use crossbeam_channel::{Receiver, unbounded};
+#[cfg(not(target_os = "android"))]
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+#[cfg(not(target_os = "android"))]
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use serde::{Deserialize, Serialize};
 
@@ -137,6 +140,7 @@ impl Bindings {
     }
 
     /// The other command already on `hotkey`, if any.
+    #[cfg(not(target_os = "android"))]
     pub fn used_by(&self, hotkey: HotKey, except: Cmd) -> Option<Cmd> {
         Cmd::all().find(|c| *c != except && self.get(*c).parse::<HotKey>().is_ok_and(|h| h.id() == hotkey.id()))
     }
@@ -166,18 +170,25 @@ impl Bindings {
 
 /// Without Ctrl, Alt or the system key, a combination would take a plain key or a
 /// capital letter away from every app.
+#[cfg(not(target_os = "android"))]
 pub fn safe_to_grab(mods: Modifiers) -> bool {
     mods.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
 }
 
-/// F13 to F24 type nothing, so they can be a shortcut on their own.
+#[cfg(not(target_os = "android"))]
 pub fn safe_alone(key: Code) -> bool {
     use Code::*;
     matches!(key, F13 | F14 | F15 | F16 | F17 | F18 | F19 | F20 | F21 | F22 | F23 | F24)
 }
 
+#[cfg(target_os = "android")]
+pub fn keycaps(_combo: &str) -> Vec<String> {
+    Vec::new()
+}
+
 /// The keycaps for a saved combination (`["Alt", "Shift", "P"]`). One that doesn't
 /// parse shows as it's written, so the file's mistake can be found.
+#[cfg(not(target_os = "android"))]
 pub fn keycaps(combo: &str) -> Vec<String> {
     if combo.is_empty() {
         return Vec::new();
@@ -198,6 +209,7 @@ pub fn keycaps(combo: &str) -> Vec<String> {
     caps
 }
 
+#[cfg(not(target_os = "android"))]
 fn key_name(key: Code) -> String {
     #[cfg(windows)]
     if let Some(symbol) = layout::symbol(key, layout::active()) {
@@ -280,6 +292,7 @@ pub mod layout {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub struct GlobalHotkeys {
     manager: GlobalHotKeyManager,
     events: Receiver<GlobalHotKeyEvent>,
@@ -287,6 +300,7 @@ pub struct GlobalHotkeys {
     failed: Vec<Cmd>,
 }
 
+#[cfg(not(target_os = "android"))]
 impl GlobalHotkeys {
     /// `wake` runs on every press: egui draws no frames on its own while the window is
     /// minimized or hidden, so nothing would read the press until it was shown again.
@@ -348,11 +362,34 @@ impl GlobalHotkeys {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 /// Whether `cmd` is to be registered: not when it's unset or switched off, nor while
 /// `away`, apart from Show or hide the window.
 fn wanted(bindings: &Bindings, cmd: Cmd, away: bool) -> bool {
     let set = !bindings.get(cmd).is_empty() && bindings.enabled && bindings.is_on(cmd);
     set && (!away || cmd == Cmd::ToggleWindow)
+}
+
+#[cfg(target_os = "android")]
+pub struct GlobalHotkeys;
+
+#[cfg(target_os = "android")]
+impl GlobalHotkeys {
+    pub fn new(_wake: impl Fn() + Send + Sync + 'static) -> Result<Self, std::convert::Infallible> {
+        Ok(Self)
+    }
+
+    pub fn register(&mut self, _bindings: &Bindings, _away: bool) {}
+
+    pub fn unregister_all(&mut self) {}
+
+    pub fn failed(&self, _cmd: Cmd) -> bool {
+        false
+    }
+
+    pub fn pressed(&self) -> Vec<Cmd> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

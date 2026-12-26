@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), not(target_os = "android")), windows_subsystem = "windows")]
 
 // First: its tr! is used everywhere after.
 #[macro_use]
@@ -100,6 +100,152 @@ use crossbeam_channel::unbounded;
 pub const DEFAULT_SIZE: [f32; 2] = [1200.0, 780.0];
 pub const MIN_SIZE: [f32; 2] = [760.0, 480.0];
 
+#[cfg(target_os = "android")]
+static ANDROID_DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn android_main(app: android_activity::AndroidApp) {
+    if let Some(dir) = app.internal_data_path() {
+        let _ = ANDROID_DATA_DIR.set(dir);
+    }
+    let _ = run_android(app);
+}
+
+#[cfg(target_os = "android")]
+fn run_android(app: android_activity::AndroidApp) -> eframe::Result {
+    init_logging();
+    stream::init_dev_hooks();
+    dns::init(&data_dir());
+    proxy::init(&data_dir());
+    std::thread::spawn(|| drop(sources::load(&data_dir())));
+    std::thread::spawn(|| backend::sweep_own_parts(&data_dir()));
+    preset::load_installed(&preset::themes_dir(&data_dir()));
+
+    let renderer = renderer::init(&data_dir());
+    let options = eframe::NativeOptions {
+        android_app: Some(app),
+        renderer: match renderer {
+            renderer::Renderer::OpenGl => eframe::Renderer::Glow,
+            renderer::Renderer::Wgpu => eframe::Renderer::Wgpu,
+        },
+        persistence_path: Some(data_dir().join("app.ron")),
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        wgpu_options: renderer::wgpu_options(),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "ytm-rs",
+        options,
+        Box::new(|cc| {
+            let language = cc.storage.and_then(|storage| storage.get_string("language")).filter(|l| !l.is_empty());
+            i18n::init(language.as_deref());
+
+            let ctx = cc.egui_ctx.clone();
+            theme::install_style(&ctx);
+            theme::install_fonts(&ctx, "inter", &[]);
+            theme::warm_fonts(&ctx);
+
+            static CTX: OnceLock<egui::Context> = OnceLock::new();
+            let _ = CTX.set(ctx.clone());
+            let wake = || {
+                if let Some(c) = CTX.get() {
+                    c.request_repaint();
+                }
+            };
+
+            let volume = cc
+                .storage
+                .and_then(|s| s.get_string("volume"))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.8f32);
+            let log_setting = cc.storage.and_then(|s| s.get_string("log_volume"));
+            let log_volume = log_setting.as_deref().is_none_or(|v| v == "1");
+            let volume = if log_setting.is_none() { volume.cbrt() } else { volume };
+
+            let device = destination::Destination::parse(&cc.storage.and_then(|s| s.get_string("output_device")).unwrap_or_default());
+            destination::set_allowed(cc.storage.and_then(|s| s.get_string("local_network")).is_some_and(|v| v == "1"));
+
+            let (audio_tx, audio_rx) = unbounded();
+            let audio = audio::spawn(volume, log_volume, device, audio_tx, wake);
+
+            let data_dir = data_dir();
+            let (resp_tx, resp_rx) = unbounded();
+            let backend = backend::Backend::new(data_dir, resp_tx, audio.clone(), Arc::new(wake))?;
+
+            egui_extras::install_image_loaders(&ctx);
+            ctx.add_bytes_loader(Arc::new(images::HttpImages::new(backend.clone())));
+
+            let (_, media_rx) = unbounded();
+            let shader = std::env::var_os("YTM_NO_SHADER").is_none();
+            if let Some(gl) = &cc.gl {
+                shader::install_glass(gl);
+            }
+            let bg = match (&cc.gl, &cc.wgpu_render_state) {
+                (Some(gl), _) if shader => shader::Background::new(gl).map_err(|e| log::warn!("background shader unavailable: {e:#}")).ok(),
+                (_, Some(rs)) if shader => Some(shader::Background::new_wgpu(rs)),
+                _ => None,
+            };
+
+            Ok(Box::new(ui::App::new(
+                backend,
+                audio,
+                ui::Channels { resp_rx, audio_rx, media_rx },
+                None,
+                bg,
+                cc.storage,
+                language,
+            )))
+        }),
+    )
+}
+
+#[cfg(not(target_os = "android"))]
+pub use ::rfd;
+
+#[cfg(target_os = "android")]
+pub mod rfd {
+    use std::path::Path;
+
+    pub struct FileDialog;
+
+    impl FileDialog {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn set_title(self, _title: impl AsRef<str>) -> Self {
+            self
+        }
+        pub fn set_directory(self, _dir: impl AsRef<Path>) -> Self {
+            self
+        }
+        pub fn add_filter(self, _name: impl AsRef<str>, _extensions: &[&str]) -> Self {
+            self
+        }
+        pub fn set_file_name(self, _name: impl AsRef<str>) -> Self {
+            self
+        }
+        pub fn pick_folder(self) -> Option<std::path::PathBuf> {
+            None
+        }
+        pub fn pick_file(self) -> Option<std::path::PathBuf> {
+            None
+        }
+        pub fn pick_files(self) -> Option<Vec<std::path::PathBuf>> {
+            None
+        }
+        pub fn save_file(self) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
 fn main() -> eframe::Result {
     // glibc gives each thread that allocates its own heap (up to 8 per core), and what a
     // song frees in one isn't reused by the next song's threads: on Linux the app grew a
@@ -415,10 +561,12 @@ fn main() -> eframe::Result {
     run
 }
 
+#[cfg(not(target_os = "android"))]
 fn should_show_startup_dialog(background: bool, display: bool) -> bool {
     !background && display
 }
 
+#[cfg(not(target_os = "android"))]
 fn has_display() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -432,6 +580,7 @@ fn has_display() -> bool {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn startup_error_description(error: &str, log: Option<&std::path::Path>) -> String {
     match log {
         Some(path) => format!("{error}\n\n{}", tr!("window-startup-error-log", path = path.display().to_string())),
@@ -439,6 +588,7 @@ fn startup_error_description(error: &str, log: Option<&std::path::Path>) -> Stri
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn show_startup_error(error: &str, background: bool) {
     if !should_show_startup_dialog(background, has_display()) {
         return;
@@ -452,6 +602,11 @@ fn show_startup_error(error: &str, background: bool) {
         .set_description(startup_error_description(error, log.as_deref()))
         .set_buttons(rfd::MessageButtons::Ok)
         .show();
+}
+
+#[cfg(target_os = "android")]
+fn show_startup_error(error: &str, _background: bool) {
+    log::error!("startup error: {error}");
 }
 
 fn log_file_path() -> Option<std::path::PathBuf> {
@@ -698,6 +853,10 @@ fn settle_window_system() {
 }
 
 pub fn data_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(d) = ANDROID_DATA_DIR.get() {
+        return d.clone();
+    }
     if let Some(d) = std::env::var_os("YTM_DATA_DIR") {
         return d.into();
     }
