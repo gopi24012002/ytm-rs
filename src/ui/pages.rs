@@ -1755,8 +1755,10 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // Your own playlist's cover opens Edit playlist, where its picture changes too.
     let editable = app.logged_in && !is_album && c.owned && !matches!(id, "LM" | "SE");
     let preview = is_album && !c.thumbs.is_empty() && !crate::covers::hidden();
-    ui.horizontal_top(|ui| {
-        let (img, img_resp) = ui.allocate_exact_size(Vec2::splat(232.0), if editable || preview { Sense::click() } else { Sense::hover() });
+    let compact = ui.available_width() < 560.0;
+    let draw_cover = |ui: &mut Ui, side: f32| -> Option<Action> {
+        let mut act = None;
+        let (img, img_resp) = ui.allocate_exact_size(Vec2::splat(side), if editable || preview { Sense::click() } else { Sense::hover() });
         let img = if look.app.header_art_hover != 1.0 { Rect::from_center_size(img.center(), img.size() * (1.0 + (look.app.header_art_hover - 1.0) * theme::anim_bool(ui.ctx(), "header-art-h", img_resp.hovered(), 0.2))) } else { img };
         match look.app.header_art_shadow {
             // An empty tile is see-through: a shadow would show inside it.
@@ -1781,20 +1783,24 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 super::vector::pencil(ui, img.center(), 36.0, theme::with_alpha(Color32::WHITE, h));
             }
             if resp.clicked() {
-                acts.push(Action::EditPlaylist);
+                act = Some(Action::EditPlaylist);
             }
         } else if preview {
             let label = tr!("ui-preview-album-cover");
             let resp = widgets::named(img_resp, label).on_hover_cursor(egui::CursorIcon::ZoomIn);
             widgets::focus_ring(ui, &resp, img, theme::card_radius() + 2.0);
             if resp.on_hover_text(label).clicked() {
-                acts.push(Action::PreviewAlbumCover(c.thumbs.clone()));
+                act = Some(Action::PreviewAlbumCover(c.thumbs.clone()));
             }
         }
-        ui.add_space(26.0);
+        act
+    };
+    let mut draw_info = |ui: &mut Ui| {
         ui.vertical(|ui| {
             let full = ui.available_width();
-            ui.add_space(24.0);
+            if !compact {
+                ui.add_space(24.0);
+            }
             ui.vertical(|ui| {
                 ui.set_max_width(full.min(760.0));
                 let kind = if is_album { tr!("ui-album") } else if c.is_show() { tr!("ui-podcast") } else { tr!("transfer-playlist") };
@@ -1955,7 +1961,24 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 find_tools(ui, find, selection, page, tracks, &c.sorts, busy, sorting, acts, false);
             }
         });
-    });
+    };
+    let cover_act = if compact {
+        let act = draw_cover(ui, 180.0);
+        ui.add_space(12.0);
+        draw_info(ui);
+        act
+    } else {
+        ui.horizontal_top(|ui| {
+            let act = draw_cover(ui, 232.0);
+            ui.add_space(26.0);
+            draw_info(ui);
+            act
+        })
+        .inner
+    };
+    if let Some(a) = cover_act {
+        acts.push(a);
+    }
     ui.add_space(26.0);
     let number = |i: usize, t: &Track| is_album.then(|| t.track_nr.map_or(i + 1, |n| n as usize));
     let own = app.logged_in && c.owned && !is_album;
@@ -2754,7 +2777,7 @@ pub(super) fn settings_sheet(app: &mut App, ctx: &egui::Context, region: Rect) {
     FILTER.set(SettingsFilter { words, ..Default::default() });
     let narrow = region.width() < SETTINGS_NARROW;
     // Clear of the window's own buttons, which stay over it.
-    let top = if super::titlebar::custom() || cfg!(target_os = "macos") { 44.0 } else { 16.0 };
+    let top = if super::titlebar::custom() || cfg!(target_os = "macos") || cfg!(target_os = "android") { 44.0 } else { 16.0 };
     let sheet = if narrow {
         region.with_min_y(region.top() + top)
     } else {
@@ -3954,7 +3977,7 @@ fn settings_storage(app: &mut App, ui: &mut Ui) {
                 let export = app.listening.exporter();
                 std::thread::spawn(move || {
                     let path = super::picking(|| {
-                        rfd::FileDialog::new().set_title(tr!("settings-export-history")).add_filter("JSON Lines", &["jsonl"]).set_file_name("listening history.jsonl").save_file()
+                        crate::rfd::FileDialog::new().set_title(tr!("settings-export-history")).add_filter("JSON Lines", &["jsonl"]).set_file_name("listening history.jsonl").save_file()
                     });
                     if let Some(path) = path {
                         export(path);

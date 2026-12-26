@@ -1132,7 +1132,13 @@ fn fullscreen_progress(app: &mut App, ui: &mut Ui, screen: Rect, px: f32) {
 
 /// Header and content rects inside `area`, shared by `behind_panel` and `body`.
 fn np_rects(area: Rect, fullscreen: bool) -> (Rect, Rect) {
-    let lift = if fullscreen { 0.0 } else { 20.0 - f32::from(super::titlebar::top_margin(20, 44.0)) };
+    let lift = if fullscreen {
+        0.0
+    } else if cfg!(target_os = "android") {
+        -18.0
+    } else {
+        20.0 - f32::from(super::titlebar::top_margin(20, 44.0))
+    };
     let header = Rect::from_min_size(area.min - vec2(0.0, lift), vec2(area.width(), 44.0));
     let content = Rect::from_min_max(pos2(area.left(), header.bottom() + 12.0), area.max);
     (header, content)

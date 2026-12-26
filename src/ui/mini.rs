@@ -1399,6 +1399,10 @@ impl Mini {
             self.small = None;
             return;
         }
+        // Android runs full-screen on variable phone/tablet viewports; don't enforce desktop MIN_SIZE.
+        if cfg!(target_os = "android") {
+            return;
+        }
         // Not while Windows moves it (a drag right after restoring down): once let go.
         if moving() {
             ctx.request_repaint_after(Duration::from_millis(50));

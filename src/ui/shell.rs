@@ -678,6 +678,34 @@ fn logo_name(ui: &mut Ui, logo: &crate::preset::TopBarLook, accent: Color32) -> 
 
 /// One layout for both states, so collapsing animates: the panel narrows while icons
 /// and covers keep their column (24 pt from the left) and the labels fade and clip.
+pub fn compact_nav(app: &mut App, ui: &mut Ui) {
+    let p = app.page.clone();
+    let settings_open = app.settings_open;
+    let items: [(char, &str, Page, bool); 4] = [
+        (icon::HOUSE, crate::tr!("settings-home"), Page::Home, !settings_open && matches!(p, Page::Home | Page::ListenAgain(_))),
+        (icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, !settings_open && matches!(p, Page::Explore | Page::NewReleases | Page::Mood(_))),
+        (icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), !settings_open && matches!(p, Page::Library(_))),
+        (icon::SETTINGS, crate::tr!("settings-title"), Page::Settings, settings_open || p == Page::Settings),
+    ];
+    let w = (ui.available_width() / items.len() as f32).max(1.0);
+    let h = ui.available_height().max(48.0);
+    let accent = app.accent_color();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (glyph, label, page, selected) in items {
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            let resp = named(resp, label);
+            let fg = if selected { accent } else { theme::text_dim() };
+            icon_at(ui, pos2(rect.center().x, rect.center().y - 8.0), glyph, 19.0, fg);
+            let g = widgets::galley_based(ui, label, theme::regular(11.0), fg, w - 8.0, widgets::ui_base());
+            ui.painter().galley(pos2(rect.center().x, rect.center().y + 12.0) - g.size() / 2.0, g, fg);
+            if resp.clicked() {
+                app.actions.push(Action::Go(page));
+            }
+        }
+    });
+}
+
 pub fn sidebar(app: &mut App, ui: &mut Ui) {
     const ICON_X: f32 = 24.0;
     let t = sidebar_collapse(app, ui.ctx());
@@ -1354,7 +1382,7 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) -> Rect {
         // Room for the account button, and the window buttons when they're over this row;
         // in a narrow window the box gives way rather than run under them.
         let reserve = if in_notch { 0.0 } else { 50.0 } + super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 20.0);
-        let narrowest = if super::titlebar::custom() { 120.0 } else { 240.0 };
+        let narrowest = if super::titlebar::custom() || ui.max_rect().width() < 600.0 { 120.0 } else { 240.0 };
         let sl = &app.look().app.search_look;
         let (lead, width) = search_box_layout(
             ui.max_rect().x_range(),
@@ -2434,6 +2462,38 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let [pad_x, pad_top] = chrome.bar_pad.unwrap_or([16.0, 6.0]);
     let row = Rect::from_min_max(pos2(full.left() + pad_x, full.top() + pad_top), pos2(full.right() - pad_x, full.bottom()));
     let cy = row.center().y;
+    if full.width() < 600.0 {
+        let art_side = (row.height() - 12.0).clamp(32.0, 48.0);
+        let btn_side = 42.0;
+        let controls_w = btn_side * 2.0 + 4.0;
+        if let Some(t) = track.as_ref() {
+            let art_r = Rect::from_min_size(pos2(row.left(), cy - art_side / 2.0), Vec2::splat(art_side));
+            if !t.thumbs.is_empty() {
+                paint_cover(ui, art_r, &t.thumbs, theme::corner(6.0), 1.0);
+            }
+            let text_left = art_r.right() + 10.0;
+            let text_w = (row.right() - controls_w - 8.0 - text_left).max(20.0);
+            let title_g = widgets::galley_based(ui, &t.title, theme::semibold(14.0), theme::text(), text_w, widgets::ui_base());
+            let artist_g = widgets::galley_based(ui, &t.artist_line(), theme::regular(12.0), theme::text_dim(), text_w, widgets::ui_base());
+            ui.painter().galley(pos2(text_left, cy - 16.0), title_g, theme::text());
+            ui.painter().galley(pos2(text_left, cy + 2.0), artist_g, theme::text_dim());
+        }
+        let play_r = Rect::from_center_size(pos2(row.right() - btn_side * 1.5 - 4.0, cy), Vec2::splat(btn_side));
+        let play_glyph = if playing { icon::PAUSE } else { icon::PLAY };
+        let play_label = if playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") };
+        let play_resp = named(ui.interact(play_r, ui.scope_id().with("compact-play"), Sense::click()), play_label);
+        icon_at(ui, play_r.center(), play_glyph, 20.0, theme::text());
+        if play_resp.clicked() {
+            app.actions.push(Action::TogglePlay);
+        }
+        let next_r = Rect::from_center_size(pos2(row.right() - btn_side * 0.5, cy), Vec2::splat(btn_side));
+        let next_resp = named(ui.interact(next_r, ui.scope_id().with("compact-next"), Sense::click()), crate::tr!("ui-next"));
+        icon_at(ui, next_r.center(), icon::SKIP_FORWARD, 20.0, theme::text());
+        if next_resp.clicked() {
+            app.next();
+        }
+        return;
+    }
     let time_under = chrome.time_at == crate::preset::TimeAt::UnderTransport;
     // Stock YouTube Music's order: the transport on the left, the song in the middle.
     let song_middle = chrome.bar_layout == crate::preset::BarLayout::SongMiddle;
