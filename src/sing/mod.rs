@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub use client::Device;
 pub use source::Sing;
 
 /// MDX-Net models' rate and STFT hop.
@@ -106,6 +107,37 @@ pub fn set_model(id: &str) {
     }
 }
 
+/// Whether this platform has a GPU execution path for Sing.
+pub fn has_gpu() -> bool {
+    client::Ep::preferred() != client::Ep::Cpu
+}
+
+/// Restore the processor choice at startup without clearing `cpu-fallback` or stopping
+/// any worker.
+pub fn init_device(d: Device) {
+    CTL.init_device(d);
+}
+
+pub fn device() -> Device {
+    CTL.device()
+}
+
+/// Choose the processor for Sing without blocking on a busy worker. Switching back to
+/// `Auto` clears any saved GPU fallback so the GPU is tried again.
+pub fn set_device(d: Device) {
+    let changed = CTL.set_device(d);
+    if d == Device::Auto {
+        let _ = std::fs::remove_file(cpu_fallback_file());
+        if let Some(e) = LazyLock::get(&ENGINE) {
+            e.clear_fallback.store(true, Ordering::SeqCst);
+        }
+    }
+    if changed {
+        log::info!("sing: using {} processor", d.arg());
+    }
+    stop_worker(false);
+}
+
 /// Sing's folder in the app's data folder.
 pub fn dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -181,8 +213,12 @@ struct Engine {
     jobs: crossbeam_channel::Sender<source::Job>,
     /// The model the running worker has loaded (`u8::MAX`: none yet).
     worker_model: AtomicU8,
+    /// The execution provider the running worker uses (`u8::MAX`: none yet).
+    worker_ep: AtomicU8,
     /// The model the segment going in is for: a worker started for it loads this one.
     job_model: AtomicU8,
+    /// Pending request to clear `Client`'s fallback state once `client` is acquired.
+    clear_fallback: AtomicBool,
     /// The worker was killed as Sing turned off: its connection is dropped before the next
     /// segment, not taken for a crash (which would move Sing to the processor for good).
     killed: AtomicBool,
@@ -191,7 +227,7 @@ struct Engine {
 /// A worker taking longer than this on one segment is hung (a GPU reset, say).
 const HUNG: Duration = Duration::from_secs(45);
 /// A worker without work for this long is stopped (paused, or left at 100%).
-const IDLE: Duration = Duration::from_secs(60);
+const IDLE: Duration = Duration::from_secs(15);
 
 fn cpu_fallback_file() -> PathBuf {
     dir().join("cpu-fallback")
@@ -202,11 +238,12 @@ static ENGINE: LazyLock<Arc<Engine>> = LazyLock::new(|| {
     let cpu = cpu_fallback_file().exists();
     let engine = Arc::new_cyclic(|weak: &std::sync::Weak<Engine>| {
         let weak = weak.clone();
-        let spawn = Box::new(move |ep| match weak.upgrade() {
+        let spawn = Box::new(move |ep: client::Ep| match weak.upgrade() {
             Some(e) => {
                 let m = e.job_model.load(Ordering::Relaxed);
                 let conn = client::spawn_child(ep, &MODELS[m as usize], &e.child)?;
                 e.worker_model.store(m, Ordering::Relaxed);
+                e.worker_ep.store(ep.code() as u8, Ordering::Relaxed);
                 Ok(conn)
             }
             None => anyhow::bail!("sing: shutting down"),
@@ -223,7 +260,9 @@ static ENGINE: LazyLock<Arc<Engine>> = LazyLock::new(|| {
             start: Instant::now(),
             jobs,
             worker_model: AtomicU8::new(u8::MAX),
+            worker_ep: AtomicU8::new(u8::MAX),
             job_model: AtomicU8::new(CTL.model()),
+            clear_fallback: AtomicBool::new(false),
             killed: AtomicBool::new(false),
         }
     });
@@ -316,10 +355,16 @@ fn separate(rate: u32, l: &[f32], r: &[f32], wanted: &dyn Fn() -> bool) -> anyho
     if e.killed.swap(false, Ordering::SeqCst) {
         c.stop();
     }
-    // Another model chosen since it started (a segment was in it as it was chosen).
+    if e.clear_fallback.swap(false, Ordering::SeqCst) {
+        c.clear_fallback();
+        let _ = std::fs::remove_file(cpu_fallback_file());
+    }
+    c.set_force_cpu(CTL.device() == Device::Cpu);
+    // Another model or processor chosen since it started (a segment was in it as it was chosen).
     let model = CTL.model();
-    if c.running() && e.worker_model.load(Ordering::Relaxed) != model {
+    if c.running() && (e.worker_model.load(Ordering::Relaxed) != model || e.worker_ep.load(Ordering::Relaxed) != c.ep().code() as u8) {
         c.stop();
+        *e.child.lock().unwrap() = None;
     }
     // Before a worker loads them, its files are checked (once a session). Damaged and
     // deleted, Sing offers its download again: not a failure of the worker.

@@ -1585,6 +1585,7 @@ impl App {
         let link_stamp = get(crate::aerilink::STAMP).and_then(|v| v.parse().ok()).unwrap_or(0);
         let sing_on = get("sing_on").is_some_and(|v| v == "1");
         let sing_model = get("sing_model");
+        let sing_device = get("sing_device").as_deref().and_then(crate::sing::Device::from_arg).unwrap_or_default();
         let app_icon = crate::appicon::load(backend.data_dir());
         let offline_playlist_scope = backend.playlist_cache_scope();
         let offline_playlists = offline_playlists::Snapshots::load(backend.data_dir(), offline_playlist_scope.as_ref());
@@ -2238,6 +2239,8 @@ impl App {
         }
         jam::dev_hooks(&mut app);
         // Sing as it was left; its worker only starts with the first song that needs it.
+        // init_device keeps an existing cpu-fallback file intact across restarts.
+        crate::sing::init_device(sing_device);
         crate::sing::set_level(app.sing_level as f32 / 100.0);
         if let Some(m) = &sing_model {
             crate::sing::set_model(m);
@@ -3994,6 +3997,7 @@ impl App {
         storage.set_string("sing_level", self.sing_level.to_string());
         storage.set_string("sing_on", b(crate::sing::on()));
         storage.set_string("sing_model", crate::sing::current_model().id.to_owned());
+        storage.set_string("sing_device", crate::sing::device().arg().to_owned());
         storage.set_string("show_roman", b(self.show_roman));
         storage.set_string("roman_only", b(self.roman_only));
         storage.set_string("show_trans", b(self.show_trans));

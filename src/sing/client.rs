@@ -10,6 +10,30 @@ use anyhow::Context;
 
 use super::proto;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Device {
+    #[default]
+    Auto = 0,
+    Cpu = 1,
+}
+
+impl Device {
+    pub fn arg(self) -> &'static str {
+        match self {
+            Device::Auto => "auto",
+            Device::Cpu => "cpu",
+        }
+    }
+
+    pub fn from_arg(s: &str) -> Option<Device> {
+        match s {
+            "auto" => Some(Device::Auto),
+            "cpu" => Some(Device::Cpu),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ep {
     Cpu,
@@ -57,18 +81,28 @@ pub struct Client {
     spawn: Spawn,
     conn: Option<Box<dyn Conn>>,
     preferred: Ep,
-    /// The GPU failed: the CPU from now on. Saved by `on_fallback`.
+    /// The GPU failed in Auto mode: the CPU from now on until cleared. Saved by `on_fallback`.
     cpu: bool,
+    /// Explicit CPU choice by the user: uses CPU without triggering `on_fallback`.
+    force_cpu: bool,
     on_fallback: Box<dyn FnMut() + Send>,
 }
 
 impl Client {
     pub fn new(spawn: Spawn, preferred: Ep, cpu: bool, on_fallback: Box<dyn FnMut() + Send>) -> Self {
-        Self { spawn, conn: None, preferred, cpu: cpu || preferred == Ep::Cpu, on_fallback }
+        Self { spawn, conn: None, preferred, cpu: cpu || preferred == Ep::Cpu, force_cpu: false, on_fallback }
     }
 
     pub fn ep(&self) -> Ep {
-        if self.cpu { Ep::Cpu } else { self.preferred }
+        if self.force_cpu || self.cpu { Ep::Cpu } else { self.preferred }
+    }
+
+    pub fn set_force_cpu(&mut self, force: bool) {
+        self.force_cpu = force;
+    }
+
+    pub fn clear_fallback(&mut self) {
+        self.cpu = self.preferred == Ep::Cpu;
     }
 
     pub fn running(&self) -> bool {
@@ -369,5 +403,65 @@ mod tests {
         let (mut c, spawned, _) = client(None, true);
         assert!(c.separate(48_000, &[1.0], &[2.0], &|| true).is_err());
         assert_eq!(*spawned.lock().unwrap(), [Ep::DirectMl, Ep::Cpu]);
+    }
+
+    #[test]
+    fn explicit_cpu_preference_never_triggers_fallback_and_auto_restores_gpu() {
+        let (mut c, spawned, fallbacks) = client(Some(None), false);
+        c.set_force_cpu(true);
+        assert_eq!(c.ep(), Ep::Cpu);
+        c.separate(48_000, &[1.0], &[2.0], &|| true).unwrap();
+        assert_eq!(*spawned.lock().unwrap(), [Ep::Cpu]);
+        assert_eq!(fallbacks.load(Ordering::Relaxed), 0);
+
+        // Even a failing explicit CPU worker does not set fallback.
+        let (mut c_fail, spawned_fail, fallbacks_fail) = client(Some(None), true);
+        c_fail.set_force_cpu(true);
+        assert!(c_fail.separate(48_000, &[1.0], &[2.0], &|| true).is_err());
+        assert_eq!(*spawned_fail.lock().unwrap(), [Ep::Cpu]);
+        assert_eq!(fallbacks_fail.load(Ordering::Relaxed), 0);
+
+        // Switching back to Auto restores the preferred GPU EP.
+        c.stop();
+        c.set_force_cpu(false);
+        assert_eq!(c.ep(), Ep::DirectMl);
+        c.separate(48_000, &[1.0], &[2.0], &|| true).unwrap();
+        assert_eq!(*spawned.lock().unwrap(), [Ep::Cpu, Ep::DirectMl]);
+        assert_eq!(fallbacks.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn auto_mode_still_falls_back_on_gpu_crash_and_recovers_when_cleared() {
+        let gpu_works = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gw = gpu_works.clone();
+        let spawned = Arc::new(Mutex::new(Vec::new()));
+        let s = spawned.clone();
+        let fallbacks = Arc::new(AtomicUsize::new(0));
+        let f = fallbacks.clone();
+        let spawn: Spawn = Box::new(move |ep| {
+            s.lock().unwrap().push(ep);
+            if ep != Ep::Cpu && !gw.load(Ordering::Relaxed) {
+                anyhow::bail!("GPU crashed");
+            }
+            Ok(Box::new(Fake { left: None }) as Box<dyn Conn>)
+        });
+        let mut c = Client::new(spawn, Ep::DirectMl, false, Box::new(move || _ = f.fetch_add(1, Ordering::Relaxed)));
+
+        // GPU failure in Auto triggers on_fallback.
+        c.separate(48_000, &[1.0], &[2.0], &|| true).unwrap();
+        assert_eq!(c.ep(), Ep::Cpu);
+        assert_eq!(fallbacks.load(Ordering::Relaxed), 1);
+
+        // Explicit Cpu keeps fallback intact if not cleared, while Auto + clear_fallback restores GPU.
+        c.stop();
+        c.set_force_cpu(true);
+        c.set_force_cpu(false);
+        assert_eq!(c.ep(), Ep::Cpu);
+
+        gpu_works.store(true, Ordering::Relaxed);
+        c.clear_fallback();
+        assert_eq!(c.ep(), Ep::DirectMl);
+        c.separate(48_000, &[1.0], &[2.0], &|| true).unwrap();
+        assert_eq!(*spawned.lock().unwrap(), [Ep::DirectMl, Ep::Cpu, Ep::DirectMl]);
     }
 }

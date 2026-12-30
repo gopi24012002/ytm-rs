@@ -2,7 +2,7 @@
 //! makes its vocals on a thread of its own.
 //!
 //! The feeder opens a second decoder over the song's buffer (no second download), decodes
-//! up to ~20 s ahead of playback, cuts the audio into the model's segments (25% overlap),
+//! up to ~10 s ahead of playback, cuts the audio into the model's segments (25% overlap),
 //! has the worker separate each one and overlap-adds the vocals. It hands them on in small
 //! blocks, each with the song's own samples alongside, numbered by frame.
 //!
@@ -23,7 +23,9 @@ use crate::stream::Shared;
 /// Frames per block handed from the feeder to `Sing`.
 pub const BLOCK: usize = 2048;
 /// How far ahead of playback the feeder may get.
-const AHEAD_SECS: usize = 20;
+const AHEAD_SECS: usize = 10;
+/// Paced lead buffer after the initial segment: keeps a segment ahead without bursting.
+const PACE_SECS: usize = 4;
 /// Overlap between segments, as a share of one.
 const OVERLAP: f64 = 0.25;
 /// The glide when the vocal comes in or out (as `stereo.rs`'s).
@@ -52,7 +54,9 @@ pub struct Ctl {
     waited: AtomicU32,
     /// The model chosen, by its place in `MODELS`.
     model: AtomicU8,
-    /// Counts each turn on or off and each model chosen: a job from before is done with.
+    /// The processor chosen (`Device::Auto` or `Device::Cpu`).
+    device: AtomicU8,
+    /// Counts each turn on or off, model change, or processor change: old jobs end.
     era: AtomicU32,
 }
 
@@ -69,6 +73,7 @@ impl Ctl {
             out_of_step: AtomicU32::new(NONE),
             waited: AtomicU32::new(NONE),
             model: AtomicU8::new(super::DEFAULT_MODEL),
+            device: AtomicU8::new(super::Device::Auto as u8),
             era: AtomicU32::new(0),
         }
     }
@@ -113,6 +118,25 @@ impl Ctl {
     /// Whether it changed.
     pub fn set_model(&self, i: u8) -> bool {
         let changed = self.model.swap(i, Ordering::Relaxed) != i;
+        if changed {
+            self.era.fetch_add(1, Ordering::Relaxed);
+        }
+        changed
+    }
+    pub fn device(&self) -> super::Device {
+        match self.device.load(Ordering::Relaxed) {
+            1 => super::Device::Cpu,
+            _ => super::Device::Auto,
+        }
+    }
+    /// Restore desired processor at startup without touching era or worker state.
+    pub fn init_device(&self, d: super::Device) {
+        self.device.store(d as u8, Ordering::Relaxed);
+    }
+    /// Whether it changed.
+    pub fn set_device(&self, d: super::Device) -> bool {
+        let v = d as u8;
+        let changed = self.device.swap(v, Ordering::Relaxed) != v;
         if changed {
             self.era.fetch_add(1, Ordering::Relaxed);
         }
@@ -606,6 +630,19 @@ pub fn feed(job: Job) {
     while job.drain.try_recv().is_ok() || job.recycle.try_recv().is_ok() {}
 }
 
+fn pace_blocks(rate: u32) -> usize {
+    (PACE_SECS * rate as usize).div_ceil(BLOCK)
+}
+
+/// Wait before running the next inference when at 100%, queued ahead of playback, or
+/// when enough buffered blocks are already queued. Returns `false` if cancelled.
+fn wait_before_segment(job: &Job, first: bool, pace_blocks: usize, gone: &dyn Fn() -> bool) -> bool {
+    while !gone() && (job.ctl.level() >= 1.0 || (!first && (!job.started.load(Ordering::Relaxed) || job.tx.len() >= pace_blocks))) {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    !gone()
+}
+
 fn feed_song(job: &Job) -> anyhow::Result<()> {
     use rodio::Source;
     let Some(shared) = job.shared.clone() else { return Ok(()) };
@@ -624,22 +661,17 @@ fn feed_song(job: &Job) -> anyhow::Result<()> {
         }
     }
     let (seg, ov) = segment(&super::MODELS[job.model as usize], rate);
+    let pace_blocks = pace_blocks(rate);
     let gone = || job.cancel.load(Ordering::Relaxed) || !job.ctl.on() || job.ctl.era() != job.era;
     let mut first = true;
     let separate = |l: &[f32], r: &[f32]| {
-        // Left at 100%: no work, so the worker goes idle and is stopped. And a song not
-        // playing yet waits after its first segment.
-        let wait = |first: bool| !gone() && (job.ctl.level() >= 1.0 || (!first && !job.started.load(Ordering::Relaxed)));
-        while wait(first) {
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        first = false;
-        if gone() {
+        if !wait_before_segment(job, first, pace_blocks, &gone) {
             anyhow::bail!("cancelled");
         }
+        first = false;
         super::separate(rate, l, r, &|| !gone())
     };
-    let res = run(&mut dec, ch, seg, ov, job.start, &job.cancel, separate, |b| send(job, b));
+    let res = run_with_reuse(&mut dec, ch, seg, ov, job.start, &job.cancel, separate, || job.recycle.try_recv().ok(), |b| send(job, b));
     match res {
         Err(e) if gone() => {
             log::debug!("sing: feeder stopped: {e:#}");
@@ -649,10 +681,8 @@ fn feed_song(job: &Job) -> anyhow::Result<()> {
     }
 }
 
-/// Hand a block on, waiting while 20 s are queued. `false` once `Sing` has gone.
+/// Hand a block on, waiting while `AHEAD_SECS` are queued. `false` once `Sing` has gone.
 fn send(job: &Job, b: Block) -> bool {
-    // Blocks played: freed here rather than on the audio thread.
-    while job.recycle.try_recv().is_ok() {}
     let mut b = b;
     loop {
         if job.cancel.load(Ordering::Relaxed) {
@@ -668,6 +698,7 @@ fn send(job: &Job, b: Block) -> bool {
 
 /// Separate `src` (interleaved, `ch` channels) segment by segment and hand on the vocals
 /// in blocks numbered from `start`. Returns at the song's end, or once `emit` says stop.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     src: &mut impl Iterator<Item = f32>,
@@ -676,7 +707,23 @@ pub fn run(
     ov: usize,
     start: u64,
     cancel: &AtomicBool,
+    separate: impl FnMut(&[f32], &[f32]) -> anyhow::Result<(Vec<f32>, Vec<f32>)>,
+    emit: impl FnMut(Block) -> bool,
+) -> anyhow::Result<()> {
+    run_with_reuse(src, ch, seg, ov, start, cancel, separate, || None, emit)
+}
+
+/// Separate `src` segment by segment, reusing recycled `Block` allocations when supplied.
+#[allow(clippy::too_many_arguments)]
+fn run_with_reuse(
+    src: &mut impl Iterator<Item = f32>,
+    ch: usize,
+    seg: usize,
+    ov: usize,
+    start: u64,
+    cancel: &AtomicBool,
     mut separate: impl FnMut(&[f32], &[f32]) -> anyhow::Result<(Vec<f32>, Vec<f32>)>,
+    mut reuse: impl FnMut() -> Option<Block>,
     mut emit: impl FnMut(Block) -> bool,
 ) -> anyhow::Result<()> {
     // Whole blocks per step (a little more overlap): a short block mid-song would leave the
@@ -721,16 +768,27 @@ pub fn run(
         let mut i = 0;
         while i < fin {
             let frames = BLOCK.min(fin - i);
-            let mut voc = Vec::with_capacity(frames * ch);
+            let samples = frames * ch;
+            let mut block = reuse().unwrap_or_else(|| Block {
+                start: 0,
+                frames: 0,
+                mix: Vec::with_capacity(samples),
+                voc: Vec::with_capacity(samples),
+            });
+            block.start = at + i as u64;
+            block.frames = frames;
+            block.mix.clear();
+            block.mix.extend_from_slice(&mix[i * ch..(i + frames) * ch]);
+            block.voc.clear();
+            block.voc.reserve(samples);
             for k in i..i + frames {
                 let (a, b) = (acc_l[k] / wsum[k], acc_r[k] / wsum[k]);
                 if ch == 1 {
-                    voc.push((a + b) * 0.5);
+                    block.voc.push((a + b) * 0.5);
                 } else {
-                    voc.extend([a, b]);
+                    block.voc.extend([a, b]);
                 }
             }
-            let block = Block { start: at + i as u64, frames, mix: mix[i * ch..(i + frames) * ch].to_vec(), voc };
             if !emit(block) {
                 return Ok(());
             }
@@ -1189,5 +1247,103 @@ mod tests {
                 assert!((v - want).abs() < 1e-5, "ch {ch} frames {frames} at {i}: {v} vs {want}");
             }
         }
+    }
+
+    #[test]
+    fn run_with_reuse_reuses_recycled_block_buffers() {
+        let ch = 2;
+        let frames = BLOCK * 4;
+        let song = signal(frames, ch);
+        let mut src = song.iter().copied();
+        let (rtx, rrx) = bounded::<Block>(4);
+        let mut seeded = Vec::new();
+        for _ in 0..2 {
+            let b = Block {
+                start: 99,
+                frames: 123,
+                mix: Vec::with_capacity(BLOCK * ch),
+                voc: Vec::with_capacity(BLOCK * ch),
+            };
+            seeded.push((b.mix.as_ptr(), b.voc.as_ptr(), b.mix.capacity(), b.voc.capacity()));
+            rtx.try_send(b).unwrap();
+        }
+        let mut emitted = Vec::new();
+        let sep = |l: &[f32], r: &[f32]| Ok((l.iter().map(|v| v * 0.5).collect(), r.iter().map(|v| v * 0.25).collect()));
+        run_with_reuse(
+            &mut src,
+            ch,
+            BLOCK * 3,
+            BLOCK,
+            0,
+            &AtomicBool::new(false),
+            sep,
+            || rrx.try_recv().ok(),
+            |b| {
+                emitted.push(b);
+                true
+            },
+        )
+        .unwrap();
+        assert!(emitted.len() >= 2);
+        for (b, (mix_p, voc_p, mix_cap, voc_cap)) in emitted.iter().zip(&seeded) {
+            assert_eq!(b.mix.as_ptr(), *mix_p, "mix allocation should be reused");
+            assert_eq!(b.voc.as_ptr(), *voc_p, "voc allocation should be reused");
+            assert_eq!(b.mix.capacity(), *mix_cap);
+            assert_eq!(b.voc.capacity(), *voc_cap);
+            assert_eq!(b.mix.len(), BLOCK * ch);
+            assert_eq!(b.voc.len(), BLOCK * ch);
+        }
+    }
+
+    #[test]
+    fn pacing_waits_for_queue_drain_and_stops_on_cancel() {
+        let c = ctl();
+        c.set_on(true);
+        c.set_level(0.3);
+        let (tx, rx) = bounded::<Block>(8);
+        let (_rtx, rrx) = bounded::<Block>(8);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(true));
+        let job = Job {
+            shared: None,
+            base: Duration::ZERO,
+            seek: false,
+            start: 0,
+            model: super::super::DEFAULT_MODEL,
+            era: c.era(),
+            tx: tx.clone(),
+            drain: rx.clone(),
+            recycle: rrx,
+            cancel: cancel.clone(),
+            started,
+            ctl: c,
+        };
+        for i in 0..3 {
+            tx.try_send(Block { start: i, frames: BLOCK, mix: vec![], voc: vec![] }).unwrap();
+        }
+        let gone = || job.cancel.load(Ordering::Relaxed) || !job.ctl.on() || job.ctl.era() != job.era;
+        // First segment never waits even if queue is already at/above pace threshold.
+        assert!(wait_before_segment(&job, true, 2, &gone));
+
+        // Subsequent segment pauses while queued blocks >= pace_blocks, then proceeds on drain.
+        let rx_drain = rx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = rx_drain.try_recv();
+            let _ = rx_drain.try_recv();
+        });
+        assert!(wait_before_segment(&job, false, 2, &gone));
+        assert!(rx.len() < 2);
+
+        // Subsequent segment returns false promptly when cancelled while paced.
+        for i in 0..3 {
+            tx.try_send(Block { start: i, frames: BLOCK, mix: vec![], voc: vec![] }).unwrap();
+        }
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        assert!(!wait_before_segment(&job, false, 2, &gone));
     }
 }

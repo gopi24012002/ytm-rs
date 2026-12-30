@@ -42,7 +42,7 @@ pub(super) fn chip(app: &mut App, ui: &mut Ui, compact: bool) -> bool {
     let popup = widgets::menu_popup(&resp).align(egui::RectAlign::BOTTOM_END).align_alternatives(&[egui::RectAlign::TOP_END]);
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     if popup.close_behavior(card_close(ui.ctx())).show(|ui| card(app, ui)).is_none() {
-        ui.ctx().data_mut(|d| d.remove::<bool>(dropdown_id()));
+        clear_dropdowns(ui.ctx());
     }
     // The card open keeps the header's buttons out, as focus does.
     resp.has_focus() || open
@@ -155,6 +155,7 @@ fn controls(app: &mut App, ui: &mut Ui) {
             text(ui, &s, 12.5, color);
         }
         model_picker(ui);
+        device_picker(ui);
         if app.jam.active() {
             text(ui, crate::tr!("sing-jam"), 12.5, theme::text_dim());
         }
@@ -172,6 +173,7 @@ fn controls(app: &mut App, ui: &mut Ui) {
     } else {
         text(ui, crate::tr!("sing-intro"), 13.5, theme::text());
         model_picker(ui);
+        device_picker(ui);
         text(ui, crate::tr!("sing-off-idle"), 12.5, theme::text_dim());
         ui.horizontal(|ui| {
             if widgets::pill(ui, crate::tr!("sing-turn-on"), None, true).clicked() {
@@ -190,7 +192,7 @@ fn model_picker(ui: &mut Ui) {
     // All vocals first: it works on every song.
     let models: Vec<&sing::Model> = sing::MODELS.iter().rev().collect();
     let options: Vec<(&str, bool)> = models.iter().map(|m| (label(m), m.id == cur.id)).collect();
-    if let Some(i) = dropdown(ui, label(cur), crate::tr!("sing-model"), &options) {
+    if let Some(i) = dropdown(ui, "model", label(cur), crate::tr!("sing-model"), &options) {
         sing::set_model(models[i].id);
         if sing::on() && !sing::install::installed() {
             sing::set_on(false);
@@ -201,15 +203,48 @@ fn model_picker(ui: &mut Ui) {
     text(ui, desc, 12.5, theme::text_dim());
 }
 
-/// Whether the card's dropdown is open.
-fn dropdown_id() -> egui::Id {
-    egui::Id::unique("sing-model-dropdown")
+/// Which processor Sing runs on, when the computer has a GPU path.
+fn device_picker(ui: &mut Ui) {
+    if !sing::has_gpu() {
+        return;
+    }
+    let label = |d: sing::Device| match d {
+        sing::Device::Auto => crate::tr!("sing-device-auto"),
+        sing::Device::Cpu => crate::tr!("sing-device-cpu"),
+    };
+    let cur = sing::device();
+    let devices = [sing::Device::Auto, sing::Device::Cpu];
+    let options: Vec<(&str, bool)> = devices.iter().map(|&d| (label(d), d == cur)).collect();
+    if let Some(i) = dropdown(ui, "device", label(cur), crate::tr!("sing-device"), &options) {
+        sing::set_device(devices[i]);
+        ui.ctx().request_repaint();
+    }
+    let desc = match cur {
+        sing::Device::Auto => crate::tr!("sing-device-auto-desc"),
+        sing::Device::Cpu => crate::tr!("sing-device-cpu-desc"),
+    };
+    text(ui, desc, 12.5, theme::text_dim());
 }
 
-/// The card stays open through clicks while its dropdown is: a click on the dropdown's
+const DROPDOWNS: [&str; 2] = ["model", "device"];
+
+/// Whether one of the card's dropdowns is open.
+fn dropdown_id(key: &str) -> egui::Id {
+    egui::Id::unique(("sing-dropdown", key))
+}
+
+fn clear_dropdowns(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        for key in DROPDOWNS {
+            d.remove_temp::<bool>(dropdown_id(key));
+        }
+    });
+}
+
+/// The card stays open through clicks while a dropdown is: a click on the dropdown's
 /// rows lands outside the card, and would close it.
 fn card_close(ctx: &egui::Context) -> egui::PopupCloseBehavior {
-    if ctx.data(|d| d.get_temp::<bool>(dropdown_id())).unwrap_or(false) {
+    if ctx.data(|d| DROPDOWNS.iter().any(|key| d.get_temp::<bool>(dropdown_id(key)).unwrap_or(false))) {
         egui::PopupCloseBehavior::IgnoreClicks
     } else {
         egui::PopupCloseBehavior::CloseOnClickOutside
@@ -217,10 +252,11 @@ fn card_close(ctx: &egui::Context) -> egui::PopupCloseBehavior {
 }
 
 /// A dropdown inside the card, full width: which of `options` (label, picked) was clicked.
-fn dropdown(ui: &mut Ui, value: &str, name: &str, options: &[(&str, bool)]) -> Option<usize> {
+fn dropdown(ui: &mut Ui, id_key: &str, value: &str, name: &str, options: &[(&str, bool)]) -> Option<usize> {
     let w = ui.available_width();
     let btn = super::pages::dropdown_button(ui, value, w, name);
-    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(dropdown_id())).unwrap_or(false);
+    let id = dropdown_id(id_key);
+    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     if btn.clicked() {
         open = !open;
     }
@@ -234,7 +270,7 @@ fn dropdown(ui: &mut Ui, value: &str, name: &str, options: &[(&str, bool)]) -> O
             }
         }
     });
-    ui.ctx().data_mut(|d| d.insert_temp(dropdown_id(), open));
+    ui.ctx().data_mut(|d| d.insert_temp(id, open));
     picked
 }
 
@@ -295,17 +331,19 @@ pub(super) fn storage_row(app: &mut App, ui: &mut Ui) {
 mod dropdown_tests {
     use egui::{CentralPanel, Event, PointerButton, Pos2, RawInput, Rect, vec2};
 
-    /// What a frame showed: the card, the dropdown, and where its button was.
+    /// What a frame showed: the card, each dropdown, and where its button was.
     struct Seen {
         card: bool,
-        menu: bool,
-        button: Rect,
+        model_menu: bool,
+        device_menu: bool,
+        model_button: Rect,
+        device_button: Rect,
     }
 
-    /// The card's popup with the dropdown in it, as `chip` and `card` show them.
-    fn frame(ctx: &egui::Context, events: Vec<Event>, open_card: bool, picked: &mut Vec<usize>) -> Seen {
+    /// The card's popup with both dropdowns in it, as `chip` and `card` show them.
+    fn frame(ctx: &egui::Context, events: Vec<Event>, open_card: bool, picked: &mut Vec<(&'static str, usize)>) -> Seen {
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
-        let (mut card, mut button) = (false, Rect::NOTHING);
+        let (mut card, mut model_button, mut device_button) = (false, Rect::NOTHING, Rect::NOTHING);
         ctx.run_ui(raw, |ui| {
             CentralPanel::default().show(ui, |ui| {
                 let chip = ui.button("Sing");
@@ -317,29 +355,35 @@ mod dropdown_tests {
                     ui.set_width(280.0);
                     ui.label("card");
                     let at = ui.next_widget_position();
-                    if let Some(i) = super::dropdown(ui, "All vocals", "Which vocals", &[("All vocals", true), ("Lead vocal only", false)]) {
-                        picked.push(i);
+                    if let Some(i) = super::dropdown(ui, "model", "All vocals", "Which vocals", &[("All vocals", true), ("Lead vocal only", false)]) {
+                        picked.push(("model", i));
                     }
-                    button = Rect::from_min_size(at, vec2(ui.available_width(), 36.0));
+                    model_button = Rect::from_min_size(at, vec2(ui.available_width(), 36.0));
+                    let at = ui.next_widget_position();
+                    if let Some(i) = super::dropdown(ui, "device", "Automatic (GPU)", "Processor", &[("Automatic (GPU)", true), ("CPU", false)]) {
+                        picked.push(("device", i));
+                    }
+                    device_button = Rect::from_min_size(at, vec2(ui.available_width(), 36.0));
                     ui.label("more of the card");
                 });
                 if shown.is_none() {
-                    ui.ctx().data_mut(|d| d.remove::<bool>(super::dropdown_id()));
+                    super::clear_dropdowns(ui.ctx());
                 }
                 card = egui::Popup::is_id_open(ui.ctx(), id);
             });
         })
         .textures_delta
         .clear();
-        let menu = ctx.data(|d| d.get_temp::<bool>(super::dropdown_id())).unwrap_or(false);
-        Seen { card, menu, button }
+        let model_menu = ctx.data(|d| d.get_temp::<bool>(super::dropdown_id("model"))).unwrap_or(false);
+        let device_menu = ctx.data(|d| d.get_temp::<bool>(super::dropdown_id("device"))).unwrap_or(false);
+        Seen { card, model_menu, device_menu, model_button, device_button }
     }
 
-    fn settle(ctx: &egui::Context, picked: &mut Vec<usize>) -> Seen {
+    fn settle(ctx: &egui::Context, picked: &mut Vec<(&'static str, usize)>) -> Seen {
         (0..3).map(|_| frame(ctx, vec![], false, picked)).last().unwrap()
     }
 
-    fn click(ctx: &egui::Context, p: Pos2, picked: &mut Vec<usize>) -> Seen {
+    fn click(ctx: &egui::Context, p: Pos2, picked: &mut Vec<(&'static str, usize)>) -> Seen {
         let press = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
         frame(ctx, vec![Event::PointerMoved(p)], false, picked);
         frame(ctx, vec![press(true)], false, picked);
@@ -362,24 +406,37 @@ mod dropdown_tests {
         let mut picked = Vec::new();
         frame(&ctx, vec![], true, &mut picked);
         let s = settle(&ctx, &mut picked);
-        assert!(s.card && !s.menu, "the card opens, its dropdown closed");
+        assert!(s.card && !s.model_menu && !s.device_menu, "the card opens, its dropdowns closed");
 
-        let s = click(&ctx, s.button.center(), &mut picked);
-        assert!(s.card, "opening the dropdown keeps the card open");
-        assert!(s.menu, "the dropdown opens");
+        let s = click(&ctx, s.model_button.center(), &mut picked);
+        assert!(s.card, "opening the model dropdown keeps the card open");
+        assert!(s.model_menu && !s.device_menu, "only the model dropdown opens");
 
         let s = click(&ctx, second_row(&ctx), &mut picked);
-        assert_eq!(picked, [1], "the second row was picked");
-        assert!(!s.menu, "picking closes the dropdown");
+        assert_eq!(picked, [("model", 1)], "the second model row was picked");
+        assert!(!s.model_menu, "picking closes the model dropdown");
+        assert!(s.card, "picking keeps the card open");
+
+        let s = click(&ctx, s.device_button.center(), &mut picked);
+        assert!(s.card, "opening the device dropdown keeps the card open");
+        assert!(s.device_menu && !s.model_menu, "only the device dropdown opens");
+
+        let s = click(&ctx, second_row(&ctx), &mut picked);
+        assert_eq!(picked, [("model", 1), ("device", 1)], "the second device row was picked");
+        assert!(!s.device_menu, "picking closes the device dropdown");
         assert!(s.card, "picking keeps the card open");
 
         // Opened again, then a click away from both: the dropdown closes, the card stays.
-        let s = click(&ctx, s.button.center(), &mut picked);
-        assert!(s.menu);
+        let s = click(&ctx, s.device_button.center(), &mut picked);
+        assert!(s.device_menu);
         let s = click(&ctx, Pos2::new(780.0, 580.0), &mut picked);
-        assert!(!s.menu && s.card, "a click outside closes the dropdown first");
+        assert!(!s.device_menu && s.card, "a click outside closes the dropdown first");
         let s = click(&ctx, Pos2::new(780.0, 580.0), &mut picked);
         assert!(!s.card, "then the card");
-        assert_eq!(picked, [1]);
+        assert!(ctx.data(|d| {
+            d.get_temp::<bool>(super::dropdown_id("model")).is_none()
+                && d.get_temp::<bool>(super::dropdown_id("device")).is_none()
+        }), "closing the card clears both dropdown states");
+        assert_eq!(picked, [("model", 1), ("device", 1)]);
     }
 }
