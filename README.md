@@ -259,11 +259,13 @@ The app is at `target\release\ytm-rs.exe`.
 
 ```sh
 sudo apt install build-essential pkg-config perl libasound2-dev libgtk-3-dev \
-  libwebkit2gtk-4.1-dev libxdo-dev libdbus-1-dev
+  libwebkit2gtk-4.1-dev libxdo-dev libdbus-1-dev nasm
 cargo build --release
 ```
 
 The app is at `target/release/ytm-rs`.
+
+`nasm` enables the fast OpenH264 assembly used for music-video playback.
 
 </details>
 
